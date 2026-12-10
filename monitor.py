@@ -145,6 +145,7 @@ class State:
     def __init__(self, session, repo, token, key):
         self.session, self.key = session, key
         self.url = f'https://api.github.com/repos/{repo}/contents/checkpoint.json'
+        self.branch = 'memory'
         self.headers = {'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json'}
         self.sha = None
         self.data = None
@@ -152,7 +153,7 @@ class State:
         self.dirty = False
 
     async def restore(self, initial=False):
-        async with self.session.get(self.url, headers=self.headers) as r:
+        async with self.session.get(self.url, headers=self.headers, params={'ref': self.branch}) as r:
             if r.status == 404 and initial:
                 self.data = {'schema': 1, 'active': False, 'cutoff': utcnow().isoformat(), 'seen': {},
                              'outbox': {}, 'health': {}, 'cooldown_until': 0}
@@ -169,7 +170,7 @@ class State:
 
     async def save(self):
         raw = seal(self.data, self.key)
-        body = {'message': 'Checkpoint', 'content': base64.b64encode(raw).decode()}
+        body = {'message': 'Checkpoint', 'content': base64.b64encode(raw).decode(), 'branch': self.branch}
         if self.sha:
             body['sha'] = self.sha
         async with self.session.put(self.url, headers=self.headers, json=body) as r:
@@ -326,6 +327,14 @@ async def run(args):
                       key_from_text(os.environ['STATE_KEY']))
         await state.restore(initial=args.initialize)
         source = Source(session, state)
+        if args.mode == 'probe':
+            for search in config['searches']:
+                sample, _ = parse_search(await source.fetch(search['url']), search['url'])
+                if sample:
+                    checked = parse_detail(await source.fetch(sample[0]['url']), sample[0])
+                    if checked is None:
+                        raise ValueError('detail_probe_failed')
+            LOG.info('Both search filters and full descriptions verified')
         if args.mode == 'live' and not state.data.get('active'):
             state.data.update(active=True, cutoff=utcnow().isoformat(), seen={}, details={}, outbox={})
             await state.save()
