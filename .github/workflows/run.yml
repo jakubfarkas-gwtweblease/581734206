@@ -1,5 +1,7 @@
 name: Run
 on:
+  schedule:
+    - cron: '7 */4 * * *'
   workflow_dispatch:
     inputs:
       mode:
@@ -21,6 +23,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   monitor:
+    if: github.event_name == 'workflow_dispatch' || vars.MONITOR_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 248
     steps:
@@ -36,8 +39,8 @@ jobs:
           STATE_KEY: ${{ secrets.STATE_KEY }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
-          MODE: ${{ inputs.mode }}
-          MINUTES: ${{ inputs.minutes }}
+          MODE: ${{ inputs.mode || 'live' }}
+          MINUTES: ${{ inputs.minutes || '238' }}
           INITIALIZE: ${{ inputs.initialize }}
         run: |
           args=()
