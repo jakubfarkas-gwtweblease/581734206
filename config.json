@@ -1,0 +1,8 @@
+{
+  "poll_seconds": 25,
+  "keywords": ["apple", "iphone", "ipad", "ipod", "macbook", "imac", "airpods", "apple watch"],
+  "searches": [
+    {"id": "apple", "url": "https://www.willhaben.at/iad/kaufen-und-verkaufen/zu-verschenken/marktplatz?keyword=apple+OR+iphone+OR+ipad+OR+ipod+OR+macbook+OR+imac+OR+airpods+OR+%22apple+watch%22&sort=1&rows=30"},
+    {"id": "bikes", "url": "https://www.willhaben.at/iad/kaufen-und-verkaufen/zu-verschenken/marktplatz/fahrraeder-radsport-4525?sort=1&rows=30"}
+  ]
+}
