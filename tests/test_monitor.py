@@ -41,8 +41,8 @@ class MonitorTests(unittest.TestCase):
         self.assertFalse(free({'PRICE_FOR_DISPLAY':'zu verschenken'}))
 
     def test_exact_message_and_long_unicode(self):
-        ad={'title':'iPhone','description':'Popis','price':'0 € · zu verschenken','url':'https://example.test'}
-        self.assertEqual(message_parts(ad),[HEADER+'\n\niPhone\n\nPopis\n\n0 € · zu verschenken\n\nhttps://example.test'])
+        ad={'title':'iPhone','description':'Popis','price':'0 € · zu verschenken','url':'https://example.test','published':'2026-12-10T06:04:12Z'}
+        self.assertEqual(message_parts(ad),[HEADER+'\n\niPhone\n\nPopis\n\n0 € · zu verschenken\n\nČas pridania inzerátu: 10.12.2026 07:04:12\n\nhttps://example.test'])
         ad['description']='🚲'*5000
         parts=message_parts(ad)
         self.assertTrue(all(len(p.encode('utf-16-le'))//2<=4096 for p in parts))

@@ -127,8 +127,15 @@ def eligible(ad, cutoff, at=None):
             and published.astimezone(TZ).date() == at.astimezone(TZ).date())
 
 
+def display_time(value):
+    value = timestamp(value) if isinstance(value, str) else value
+    return value.astimezone(TZ).strftime('%d.%m.%Y %H:%M:%S')
+
+
 def message_parts(ad):
-    text = f"{HEADER}\n\n{ad['title']}\n\n{ad['description']}\n\n{ad['price']}\n\n{ad['url']}"
+    text = (f"{HEADER}\n\n{ad['title']}\n\n{ad['description']}\n\n{ad['price']}"
+            f"\n\nČas pridania inzerátu: {display_time(ad['published'])}"
+            f"\n\n{ad['url']}")
     # Count Telegram's UTF-16 units, preserve every character in long descriptions.
     parts, chunk, size = [], '', 0
     for char in text:
@@ -302,8 +309,11 @@ async def deliver(session, state):
             item.update(state='sending', retry_at=time.time() + 120)
             await state.save()
             try:
+                # Generate after the durable checkpoint, immediately before sending.
+                sent_at = utcnow()
+                text = item['parts'][i] + '\n\nČas odoslania do Telegramu: ' + display_time(sent_at)
                 async with session.post('https://api.telegram.org/bot' + os.environ['TELEGRAM_TOKEN'] + '/sendMessage',
-                                        json={'chat_id': os.environ['CHAT_ID'], 'text': item['parts'][i],
+                                        json={'chat_id': os.environ['CHAT_ID'], 'text': text,
                                               'link_preview_options': {'is_disabled': True}}) as r:
                     body = await r.json()
                     if r.status == 429:
@@ -311,6 +321,7 @@ async def deliver(session, state):
                         await state.save(); break
                     if r.status != 200 or not body.get('ok'):
                         raise RuntimeError('telegram_rejected')
+                item.setdefault('sent_at', {})[str(i)] = sent_at.isoformat()
                 item.update(next=i + 1, state='sent' if i + 1 == len(item['parts']) else 'pending', retry_at=0)
                 await state.save()
                 await asyncio.sleep(1.1)
