@@ -129,7 +129,7 @@ def eligible(ad, cutoff, at=None):
 
 def display_time(value):
     value = timestamp(value) if isinstance(value, str) else value
-    return value.astimezone(TZ).strftime('%d.%m.%Y %H:%M:%S')
+    return value.astimezone(TZ).strftime('%H:%M:%S')
 
 
 def message_parts(ad):
