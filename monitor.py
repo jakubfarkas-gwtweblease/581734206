@@ -5,8 +5,10 @@ import base64
 import datetime as dt
 import json
 import logging
+import math
 import os
 import time
+import traceback
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
@@ -14,6 +16,7 @@ from zoneinfo import ZoneInfo
 
 import aiohttp
 from bs4 import BeautifulSoup
+from pacing import Pacing, SourceError, retry_after
 from vault import key_from_text, seal, unseal
 
 TZ = ZoneInfo('Europe/Vienna')
@@ -148,6 +151,26 @@ def message_parts(ad):
     return parts
 
 
+class StorageError(RuntimeError):
+    """Only allow controlled error labels in public Actions logs."""
+
+
+def reason(error):
+    if isinstance(error, (SourceError, StorageError)):
+        return str(error)
+    if isinstance(error, asyncio.TimeoutError):
+        return 'timeout'
+    if isinstance(error, ValueError) and str(error) in {
+        'invalid_publication_date', 'unexpected_source_page', 'unexpected_source_data',
+        'empty_source_data', 'source_not_sorted_by_date', 'truncated_source_data',
+        'invalid_ad_link', 'invalid_pagination', 'unexpected_search_schema',
+        'ad_identity_mismatch', 'unexpected_detail_schema', 'pagination_loop',
+        'pagination_limit', 'invalid_source_url', 'detail_probe_failed'
+    }:
+        return str(error)
+    return type(error).__name__
+
+
 class State:
     def __init__(self, session, repo, token, key):
         self.session, self.key = session, key
@@ -159,17 +182,34 @@ class State:
         self.lock = asyncio.Lock()
         self.dirty = False
 
+    async def read(self, initial=False):
+        for attempt in range(4):
+            delay = 0
+            try:
+                async with self.session.get(self.url, headers=self.headers, params={'ref': self.branch}) as r:
+                    if r.status == 404 and initial:
+                        return None
+                    if r.status == 200:
+                        return await r.json()
+                    delay = retry_after(r.headers.get('Retry-After'), time.time())
+                    code = 'read_http_%d' % r.status
+                    if r.status < 500 and r.status != 429 and not delay:
+                        raise StorageError(code)
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+                code = 'read_' + reason(exc)
+            if attempt == 3:
+                raise StorageError(code)
+            LOG.warning('State retry %s', code)
+            await asyncio.sleep(max(2 ** attempt, delay))
+
     async def restore(self, initial=False):
-        async with self.session.get(self.url, headers=self.headers, params={'ref': self.branch}) as r:
-            if r.status == 404 and initial:
-                self.data = {'schema': 1, 'active': False, 'cutoff': utcnow().isoformat(), 'seen': {},
-                             'outbox': {}, 'health': {}, 'cooldown_until': 0}
-                self.dirty = True
-                await self.save()
-                return
-            if r.status != 200:
-                raise RuntimeError('state_unavailable')
-            body = await r.json()
+        body = await self.read(initial)
+        if body is None:
+            self.data = {'schema': 1, 'active': False, 'cutoff': utcnow().isoformat(), 'seen': {},
+                         'outbox': {}, 'health': {}}
+            self.dirty = True
+            await self.save()
+            return
         self.sha = body['sha']
         self.data = unseal(base64.b64decode(body['content']), self.key)
         if self.data.get('schema') != 1 or not self.data.get('cutoff'):
@@ -180,10 +220,30 @@ class State:
         body = {'message': 'Checkpoint', 'content': base64.b64encode(raw).decode(), 'branch': self.branch}
         if self.sha:
             body['sha'] = self.sha
-        async with self.session.put(self.url, headers=self.headers, json=body) as r:
-            if r.status not in (200, 201):
-                raise RuntimeError('state_write_failed')
-            self.sha = (await r.json())['content']['sha']
+        for attempt in range(5):
+            delay = 0
+            try:
+                async with self.session.put(self.url, headers=self.headers, json=body) as r:
+                    if r.status in (200, 201):
+                        self.sha = (await r.json())['content']['sha']
+                        break
+                    code = 'write_http_%d' % r.status
+                    delay = retry_after(r.headers.get('Retry-After'), time.time())
+                    if r.status < 500 and r.status not in (409, 422, 429) and not delay:
+                        raise StorageError(code)
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError) as exc:
+                code = 'write_' + reason(exc)
+            LOG.warning('State reconciliation %s', code)
+            await asyncio.sleep(max(delay, 2 ** attempt))
+            # A timeout may mean GitHub accepted the write but the ACK was lost.
+            remote = await self.read(initial=not self.sha)
+            if remote and base64.b64decode(remote['content']) == raw:
+                self.sha = remote['sha']
+                break
+            if (remote or {}).get('sha') != self.sha:
+                raise StorageError('state_conflict')
+        else:
+            raise StorageError(code)
         self.dirty = False
 
 
@@ -192,26 +252,31 @@ class Source:
         self.session, self.state = session, state
         self.semaphore = asyncio.Semaphore(2)
         self.detail_queued = set()
+        self.pacing = Pacing(state)
 
     async def fetch(self, url):
         if not allowed(url):
             raise ValueError('invalid_source_url')
-        if time.time() < self.state.data.get('cooldown_until', 0):
-            raise RuntimeError('source_cooldown')
         async with self.semaphore:
+            self.pacing.check(url)
             async with self.session.get(url, headers={'User-Agent': 'Mozilla/5.0'},
                                         allow_redirects=False) as r:
-                if r.status in (403, 429):
-                    self.state.data['cooldown_until'] = time.time() + 300
-                    self.state.dirty = True
-                    raise RuntimeError('source_cooldown')
                 if r.status != 200:
-                    raise RuntimeError('source_http_error')
+                    raise self.pacing.failed(url, r.status, r.headers.get('Retry-After'))
+                self.pacing.success(url)
                 return await r.text()
 
 
 async def poll_search(source, search, state, pending, probe=False):
     url, visited = search['url'], set()
+    sid = search.get('id', 'test')
+    key = state.data.get('heads', {}).get(sid, {})
+    reconcile = time.time() >= key.get('recheck', 0)
+    anchors = set() if reconcile else set(key.get('ids', []))
+    top = []
+    boundary = max(timestamp(state.data['cutoff']) - dt.timedelta(hours=2),
+                   utcnow().astimezone(TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+                   - dt.timedelta(hours=2))
     for _ in range(50):
         if not url or url in visited:
             if url:
@@ -219,10 +284,15 @@ async def poll_search(source, search, state, pending, probe=False):
             break
         visited.add(url)
         ads, nxt = parse_search(await source.fetch(url), url)
+        if len(visited) == 1:
+            top = [a['id'] for a in ads[:8]]
         for ad in ads:
             if not probe and ad['id'] not in state.data['seen']:
                 async with state.lock:
-                    if timestamp(ad['published']) >= timestamp(state.data['cutoff']) - dt.timedelta(hours=2):
+                    if ad['id'] in state.data['seen']:
+                        continue
+                    if timestamp(ad['published']) >= boundary:
+                        ad.update(found_at=utcnow().isoformat(), feed=sid)
                         state.data.setdefault('details', {})[ad['id']] = ad
                         if ad['id'] not in source.detail_queued:
                             source.detail_queued.add(ad['id'])
@@ -231,64 +301,102 @@ async def poll_search(source, search, state, pending, probe=False):
                     state.dirty = True
         # Pagination reaches past the cutoff or today. Summary timestamps have a
         # source offset inconsistency, so retain a two-hour margin; detail decides.
-        boundary = max(timestamp(state.data['cutoff']) - dt.timedelta(hours=2),
-                       utcnow().astimezone(TZ).replace(hour=0, minute=0, second=0, microsecond=0)
-                       - dt.timedelta(hours=2))
-        if not ads or all(timestamp(a['published']) < boundary for a in ads):
+        # Stop on overlap with the PREVIOUS successful scan of this specific
+        # feed. Pages from a failed catch-up never advance the cursor.
+        overlap = len(anchors.intersection(a['id'] for a in ads))
+        if (not nxt or not ads or all(timestamp(a['published']) < boundary for a in ads)
+                or (anchors and overlap >= min(3, len(anchors)))):
             break
         url = nxt
     else:
         raise ValueError('pagination_limit')
+    if not probe and top:
+        state.data.setdefault('heads', {})[sid] = {
+            'ids': top, 'recheck': time.time() + 3600 if reconcile else key['recheck']}
+        state.dirty = True
+    return len(visited)
 
 
-async def poll_loop(source, search, state, pending, stop, period, probe):
+async def wait_or_stop(stop, seconds):
+    if seconds <= 0:
+        return
+    try:
+        await asyncio.wait_for(stop.wait(), seconds)
+    except asyncio.TimeoutError:
+        pass
+
+
+async def poll_loop(source, search, state, pending, stop, period, probe, offset=0):
     previous, intervals, durations, errors = None, [], [], 0
     health = state.data['health'].setdefault(search['id'], {})
+    await wait_or_stop(stop, offset)
     while not stop.is_set():
+        delay = source.pacing.deadline(search['url']) - time.time()
+        if delay > 0:
+            await wait_or_stop(stop, delay)
+            continue
         start = time.monotonic()
         try:
-            await poll_search(source, search, state, pending, probe)
+            pages = await poll_search(source, search, state, pending, probe)
             finished = time.monotonic()
             if previous is not None:
                 intervals.append(finished - previous)
             previous = finished
             durations.append(finished - start)
-            health.update(last_success=utcnow().isoformat(), error=None,
+            if len(durations) == 1 or health.get('error') or len(durations) % 24 == 0:
+                LOG.info('Search %s ok pages=%s successful=%s errors=%s duration=%.2fs',
+                         search['id'], pages, len(durations), errors, finished - start)
+            health.update(last_success=utcnow().isoformat(), error=None, pages=pages,
                           cycles=health.get('cycles', 0) + 1,
                           interval_seconds=intervals[-1] if intervals else None)
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, RuntimeError) as e:
-            previous = None; errors += 1
-            health.update(error=str(e) if isinstance(e, (ValueError, RuntimeError)) else 'network_error',
-                          last_failure=utcnow().isoformat())
-            LOG.warning('Search unavailable; retry will respect cooldown')
+            if isinstance(e, SourceError) and e.deferred:
+                continue
+            errors += 1
+            health.update(error=reason(e), last_failure=utcnow().isoformat())
+            LOG.warning('Search %s %s delay=%ss', search['id'], reason(e),
+                        math.ceil(max(period, source.pacing.deadline(search['url']) - time.time())))
         state.dirty = True
-        try:
-            await asyncio.wait_for(stop.wait(), max(0.1, period - (time.monotonic() - start)))
-        except asyncio.TimeoutError:
-            pass
+        await wait_or_stop(stop, max(0.1, period - (time.monotonic() - start)))
+    LOG.info('Search %s summary ok=%s errors=%s max_success_gap=%.1fs',
+             search['id'], len(durations), errors, max(intervals, default=0))
     return {'intervals': intervals, 'durations': durations, 'errors': errors}
 
 
 async def detail_loop(source, state, pending, stop):
-    while not stop.is_set() or not pending.empty():
+    while not stop.is_set():
         try:
             ad = await asyncio.wait_for(pending.get(), 1)
         except asyncio.TimeoutError:
             continue
         try:
-            detail = parse_detail(await source.fetch(ad['url']), ad)
+            try:
+                detail = parse_detail(await source.fetch(ad['url']), ad)
+            except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError, ValueError) as exc:
+                deferred = isinstance(exc, SourceError) and exc.deferred
+                attempts = ad.get('tries', 0) + int(not deferred)
+                gone = (isinstance(exc, SourceError) and exc.status in (403, 404, 410)
+                        and not exc.until)
+                until = max(getattr(exc, 'until', 0), source.pacing.deadline(ad['url']))
+                if not deferred:
+                    LOG.warning('Detail %s try=%s', reason(exc), attempts)
+                async with state.lock:
+                    if gone or (attempts >= 5 and not until):
+                        state.data['details'].pop(ad['id'], None)
+                    else:
+                        delay = 0 if until else min(600, 15 * 2 ** min(attempts, 5))
+                        ad.update(tries=attempts, retry_at=max(until, time.time() + delay))
+                        state.data['details'][ad['id']] = ad
+                    state.dirty = True
+                continue
             async with state.lock:
-                if detail and eligible(detail, state.data['cutoff']):
-                    state.data['outbox'].setdefault(ad['id'],
-                        {'ad': detail, 'parts': message_parts(detail), 'next': 0, 'state': 'pending'})
-                    await state.save()  # Durable BEFORE any Telegram request.
                 state.data.setdefault('details', {}).pop(ad['id'], None)
                 state.dirty = True
-        except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError, ValueError):
-            # Persist a retry candidate; a temporary detail failure never loses it.
-            async with state.lock:
-                state.data.setdefault('details', {})[ad['id']] = ad
-                state.dirty = True
+                if detail and eligible(detail, state.data['cutoff']):
+                    detail['detail_at'] = utcnow().isoformat()
+                    state.data['outbox'].setdefault(ad['id'],
+                        {'ad': detail, 'parts': message_parts(detail), 'next': 0, 'state': 'pending'})
+                    # deliver() checkpoints the full outbox before the first POST.
         finally:
             source.detail_queued.discard(ad['id'])
             pending.task_done()
@@ -296,12 +404,12 @@ async def detail_loop(source, state, pending, stop):
 
 async def deliver(session, state):
     for item in list(state.data['outbox'].values()):
-        if item['state'] == 'sent':
+        if item['state'] in ('expired', 'sent'):
             continue
         if not eligible(item['ad'], state.data['cutoff']):
             item['state'] = 'expired'; state.dirty = True
             continue
-        if item['state'] == 'expired' or item.get('retry_at', 0) > time.time():
+        if item.get('retry_at', 0) > time.time():
             continue
         for i in range(item['next'], len(item['parts'])):
             if not eligible(item['ad'], state.data['cutoff']):
@@ -318,15 +426,44 @@ async def deliver(session, state):
                     body = await r.json()
                     if r.status == 429:
                         item['retry_at'] = time.time() + body.get('parameters', {}).get('retry_after', 60)
+                        LOG.warning('Telegram rate limited')
                         await state.save(); break
                     if r.status != 200 or not body.get('ok'):
+                        LOG.warning('Telegram rejected request http_%s', r.status)
                         raise RuntimeError('telegram_rejected')
+                item.setdefault('confirmed_at', {})[str(i)] = utcnow().isoformat()
+                item.setdefault('telegram_date', {})[str(i)] = body.get('result', {}).get('date')
                 item.setdefault('sent_at', {})[str(i)] = sent_at.isoformat()
                 item.update(next=i + 1, state='sent' if i + 1 == len(item['parts']) else 'pending', retry_at=0)
                 await state.save()
                 await asyncio.sleep(1.1)
-            except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError, ValueError):
+            except StorageError:
+                raise
+            except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError, ValueError) as exc:
+                LOG.warning('Telegram send: %s', reason(exc))
                 await state.save(); break
+
+
+def prune(state):
+    # Keep several days of IDs across Vienna midnight. Never remove today's
+    # outbox, incomplete messages or candidates solely because a job restarted.
+    before = utcnow() - dt.timedelta(days=3)
+    for key in ('seen', 'details', 'outbox'):
+        values = state.data.setdefault(key, {})
+        for ad_id, value in list(values.items()):
+            at = value if key == 'seen' else value.get('ad', value)['published']
+            if timestamp(at) < before:
+                del values[ad_id]
+                state.dirty = True
+
+
+async def queue_due(source, state, pending):
+    now = time.time()
+    for ad in list(state.data.get('details', {}).values()):
+        if (ad['id'] not in source.detail_queued and ad.get('retry_at', 0) <= now
+                and source.pacing.deadline(ad['url']) <= now):
+            source.detail_queued.add(ad['id'])
+            await pending.put(ad)
 
 
 async def run(args):
@@ -337,6 +474,9 @@ async def run(args):
         state = State(session, os.environ['GITHUB_REPOSITORY'], os.environ['GH_TOKEN'],
                       key_from_text(os.environ['STATE_KEY']))
         await state.restore(initial=args.initialize)
+        LOG.info('State verified, mode=%s', args.mode)
+        if args.mode == 'live':
+            prune(state)
         source = Source(session, state)
         if args.mode == 'probe':
             for search in config['searches']:
@@ -350,15 +490,13 @@ async def run(args):
             state.data.update(active=True, cutoff=utcnow().isoformat(), seen={}, details={}, outbox={})
             await state.save()
         if args.mode == 'live':
-            for ad in state.data.get('details', {}).values():
-                source.detail_queued.add(ad['id'])
-                await pending.put(ad)
+            await queue_due(source, state, pending)
         tasks = [asyncio.create_task(poll_loop(source, search, state, pending, stop,
-                                              config['poll_seconds'], args.mode == 'probe'))
-                 for search in config['searches']]
+                                              config['poll_seconds'], args.mode == 'probe',
+                                              index * config['poll_seconds'] / len(config['searches'])))
+                 for index, search in enumerate(config['searches'])]
         details = asyncio.create_task(detail_loop(source, state, pending, stop))
         deadline, saved = time.monotonic() + args.minutes * 60, time.monotonic()
-        retried = time.monotonic()
         try:
             while time.monotonic() < deadline:
                 if details.done():
@@ -368,24 +506,23 @@ async def run(args):
                     if task.done():
                         await task
                         raise RuntimeError('search_worker_stopped')
-                if args.mode == 'live' and time.monotonic() - retried >= 60:
-                    for ad in list(state.data.get('details', {}).values()):
-                        if ad['id'] not in source.detail_queued:
-                            source.detail_queued.add(ad['id'])
-                            await pending.put(ad)
-                    retried = time.monotonic()
+                if args.mode == 'live':
+                    await queue_due(source, state, pending)
                 async with state.lock:
-                    if state.dirty and time.monotonic() - saved >= 60:
-                        await state.save(); saved = time.monotonic()
                     if args.mode == 'live':
                         await deliver(session, state)
+                        if state.dirty and time.monotonic() - saved >= 120:
+                            await state.save(); saved = time.monotonic()
                 await asyncio.sleep(1)
         finally:
             stop.set()
-            results = await asyncio.gather(*tasks)
-            await details
-            async with state.lock:
+            done = await asyncio.gather(*tasks, details, return_exceptions=True)
+            if args.mode == 'live' and state.dirty:
                 await state.save()
+            for value in done:
+                if isinstance(value, BaseException):
+                    raise value
+            results = done[:-1]
         if args.mode == 'probe':
             report = dict(zip([x['id'] for x in config['searches']], results))
             Path('probe.json').write_text(json.dumps(report))
@@ -393,6 +530,10 @@ async def run(args):
                    not all(20 <= x <= 30 for x in r['intervals']) for r in results):
                 raise RuntimeError('cadence_check_failed')
             LOG.info('Both searches passed source and cadence checks')
+        elif any(not result['durations'] for result in results):
+            raise RuntimeError('no_successful_search')
+        elif any(result['errors'] for result in results):
+            LOG.warning('Some searches failed, see per-feed summaries')
         LOG.info('Finished; encrypted state saved')
 
 
@@ -404,7 +545,9 @@ if __name__ == '__main__':
     parser.add_argument('--initialize', action='store_true')
     try:
         asyncio.run(run(parser.parse_args()))
-    except Exception:
+    except Exception as exc:
         # No request URLs or private payloads in public logs.
-        LOG.error('Run stopped safely; inspect encrypted state or probe result')
+        frames = [f'{f.name}:{f.lineno}' for f in traceback.extract_tb(exc.__traceback__)
+                  if Path(f.filename).name in ('monitor.py', 'vault.py', 'pacing.py')]
+        LOG.error('Run stopped safely: %s at %s', reason(exc), ' '.join(frames))
         raise SystemExit(1)
