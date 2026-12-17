@@ -4,3 +4,10 @@ __pycache__/
 .env
 *.sqlite*
 probe.json
+
+node_modules/
+.wrangler/
+.bundle/
+.dev.vars*
+.env.*
+*.secret.json
